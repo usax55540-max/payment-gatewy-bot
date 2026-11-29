@@ -1,262 +1,251 @@
-"""
-Gateway X - Telegram Payment Bot
-Button dabao -> Rs 1 ka order -> QR -> payment aate hi auto verify (har 2 sec check)
-
-Environment variables (Render me set karo):
-    BOT_TOKEN    - BotFather wala token          (zaroori)
-    API_KEY      - Gateway X wali api key (gwx_...) (zaroori)
-    UPI_ID       - default: vanshx9@ybl
-    PAYEE_NAME   - default: VanshX
-    GATEWAY_URL  - default: https://fk-01.onrender.com
-"""
-import asyncio
+import base64
 import io
-import logging
 import os
+import re
+import secrets
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from collections import defaultdict, deque
 from urllib.parse import quote
 
 import qrcode
 import requests
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ParseMode
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
+from flask import Flask, Response, jsonify, request
 
-# ----------------------------- CONFIG -----------------------------
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-API_KEY = os.environ["API_KEY"]
+# ---- Render > Environment me ye set karo ----
+API_KEY = os.environ["API_KEY"]                      # gwx_... (code me mat likhna)
 UPI_ID = os.environ.get("UPI_ID", "vanshx9@ybl")
-PAYEE_NAME = os.environ.get("PAYEE_NAME", "VanshX")
+PAYEE = os.environ.get("PAYEE_NAME", "VanshX")
 GATEWAY = os.environ.get("GATEWAY_URL", "https://fk-01.onrender.com").rstrip("/")
-PORT = int(os.environ.get("PORT", 10000))
+PRICE = 1
+TTL = 1800
 
-PRICE = 1            # rupees
-POLL_EVERY = 2       # seconds
-ORDER_TTL = 1800     # server 30 min baad order expire karta hai
+HDR = {"X-API-Key": API_KEY, "Content-Type": "application/json"}
+app = Flask(__name__)
 
-HEADERS = {"X-API-Key": API_KEY, "Content-Type": "application/json"}
+PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gateway X · Secure Pay</title>
+<style>
+*{box-sizing:border-box;margin:0}
+body{min-height:100vh;display:grid;place-items:center;padding:20px;color:#eef0ff;font-family:Inter,system-ui,Segoe UI,Arial,sans-serif;
+background:radial-gradient(900px 500px at 15% 10%,#3b1d8f55,transparent),radial-gradient(800px 500px at 90% 90%,#0e7c9a44,transparent),#080915}
+.card{width:100%;max-width:400px;padding:30px 26px;border-radius:26px;text-align:center;position:relative;
+background:linear-gradient(160deg,#ffffff14,#ffffff06);border:1px solid #ffffff22;backdrop-filter:blur(18px);box-shadow:0 30px 80px #000a}
+.brand{font-weight:800;letter-spacing:.18em;font-size:12px;color:#a99bff;margin-bottom:6px}
+h1{font-size:25px;margin-bottom:6px}
+p.sub{color:#9aa0c8;font-size:14px;line-height:1.5}
+.price{font-size:54px;font-weight:800;margin:18px 0 4px;background:linear-gradient(90deg,#fff,#b9a8ff);-webkit-background-clip:text;background-clip:text;color:transparent}
+.btn{display:block;width:100%;padding:15px;border:0;border-radius:14px;font-size:16px;font-weight:700;color:#fff;cursor:pointer;text-decoration:none;
+background:linear-gradient(90deg,#6d4aff,#00b8d9);box-shadow:0 10px 30px #6d4aff55;transition:transform .15s}
+.btn:hover{transform:translateY(-2px)}.btn.ghost{background:#ffffff14;box-shadow:none;margin-top:10px;font-size:14px}
+.view{display:none;animation:in .4s ease}.view.on{display:block}
+@keyframes in{from{opacity:0;transform:translateY(10px)}to{opacity:1}}
+.qrbox{display:inline-block;padding:12px;background:#fff;border-radius:20px;margin:16px 0 10px;box-shadow:0 0 0 6px #ffffff10,0 0 50px #6d4aff66}
+.qrbox img{width:210px;height:210px;display:block}
+.amt{font-size:30px;font-weight:800}
+.meta{font-size:12.5px;color:#9aa0c8;margin-top:4px;word-break:break-all}
+.meta b{color:#dcd6ff;font-weight:600}
+.status{display:flex;align-items:center;justify-content:center;gap:10px;margin:18px 0 6px;padding:11px;border-radius:12px;background:#ffffff0d;font-size:13.5px;color:#cfd3ff}
+.dot{width:10px;height:10px;border-radius:50%;background:#3ddc97;animation:pulse 1.4s infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 #3ddc9788}100%{box-shadow:0 0 0 12px #3ddc9700}}
+.timer{font-size:12px;color:#8a90b8;margin-bottom:12px}
+.spin{width:46px;height:46px;border:4px solid #ffffff22;border-top-color:#8b6dff;border-radius:50%;margin:30px auto 14px;animation:rot .8s linear infinite}
+@keyframes rot{to{transform:rotate(360deg)}}
+.tick{width:120px;height:120px;margin:6px auto 10px;filter:drop-shadow(0 0 25px #3ddc97aa)}
+.tick circle{fill:none;stroke:#3ddc97;stroke-width:5;stroke-dasharray:314;stroke-dashoffset:314;animation:draw .7s ease forwards;transform-origin:center;transform:rotate(-90deg)}
+.tick path{fill:none;stroke:#3ddc97;stroke-width:6;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:60;stroke-dashoffset:60;animation:draw .5s .65s ease forwards}
+@keyframes draw{to{stroke-dashoffset:0}}
+.ok h2{font-size:27px;background:linear-gradient(90deg,#3ddc97,#9bffd4);-webkit-background-clip:text;background-clip:text;color:transparent;animation:pop .6s .9s both}
+.ok .rows{animation:pop .6s 1.1s both}
+@keyframes pop{from{opacity:0;transform:scale(.85)}to{opacity:1;transform:scale(1)}}
+.rows{margin:16px 0;padding:14px;border-radius:14px;background:#ffffff0d;font-size:13.5px;text-align:left}
+.rows div{display:flex;justify-content:space-between;gap:12px;padding:5px 0}.rows span{color:#9aa0c8}.rows b{word-break:break-all;text-align:right}
+#toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:#ff4d6d;padding:11px 18px;border-radius:12px;font-size:14px;display:none;z-index:9}
+canvas{position:fixed;inset:0;pointer-events:none;z-index:5}
+.foot{margin-top:18px;font-size:11.5px;color:#6c7199}
+</style>
+</head>
+<body>
+<canvas id="cf"></canvas>
+<div class="card">
+  <div class="brand">GATEWAY X</div>
 
-logging.basicConfig(format="%(asctime)s | %(levelname)s | %(message)s", level=logging.INFO)
-log = logging.getLogger("gwx-bot")
-logging.getLogger("httpx").setLevel(logging.WARNING)
+  <div class="view on" id="v-home">
+    <h1>Secure Payment</h1>
+    <p class="sub">Instant UPI payment with automatic verification.</p>
+    <div class="price">₹1</div>
+    <p class="sub" style="margin-bottom:22px">One-time payment · No extra charges</p>
+    <button class="btn" onclick="pay()">⚡ Pay ₹1 Now</button>
+  </div>
 
-# user_id -> {"order_id": str, "task": asyncio.Task}
-ACTIVE = {}
+  <div class="view" id="v-load"><div class="spin"></div><p class="sub">Creating your secure order…<br>(first time 30-60 sec lag sakte hain)</p></div>
+
+  <div class="view" id="v-pay">
+    <h1>Scan &amp; Pay</h1>
+    <div class="qrbox"><img id="qr" alt="UPI QR"></div>
+    <div class="amt" id="amt"></div>
+    <div class="meta">UPI: <b id="upi"></b></div>
+    <div class="meta">Order: <b id="oid"></b></div>
+    <div class="status"><span class="dot"></span>Payment will be verified automatically</div>
+    <div class="timer">Expires in <span id="t">30:00</span></div>
+    <a class="btn" id="open" href="#">Open UPI App</a>
+    <p class="sub" style="font-size:12px;margin-top:12px">⚠ Bilkul yahi amount pay karo, warna verify nahi hoga.</p>
+  </div>
+
+  <div class="view ok" id="v-ok">
+    <svg class="tick" viewBox="0 0 120 120"><circle cx="60" cy="60" r="50"/><path d="M38 62l16 16 30-34"/></svg>
+    <h2>Payment Received!</h2>
+    <p class="sub">Thank you, your payment is confirmed.</p>
+    <div class="rows">
+      <div><span>Amount</span><b id="ok-amt"></b></div>
+      <div><span>Order ID</span><b id="ok-oid"></b></div>
+      <div><span>UTR</span><b id="ok-utr"></b></div>
+    </div>
+    <button class="btn ghost" onclick="reset()">Make another payment</button>
+  </div>
+
+  <div class="view" id="v-exp">
+    <h1>⌛ Order Expired</h1>
+    <p class="sub" style="margin:10px 0 20px">Payment nahi mila. Naya order banao.</p>
+    <button class="btn" onclick="reset()">Try again</button>
+  </div>
+
+  <div class="foot">🔒 Secured by Gateway X</div>
+</div>
+<div id="toast"></div>
+
+<script>
+const $=s=>document.querySelector(s);
+let oid=null,pollId=null,tickId=null,deadline=0,busy=false;
+
+function view(n){document.querySelectorAll('.view').forEach(v=>v.classList.remove('on'));$('#v-'+n).classList.add('on')}
+function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3500)}
+function stop(){clearInterval(pollId);clearInterval(tickId)}
+function reset(){stop();oid=null;view('home')}
+
+async function pay(){
+  view('load');
+  try{
+    const r=await fetch('/api/create',{method:'POST'});
+    const d=await r.json();
+    if(!r.ok) throw new Error(d.error||'Order nahi bana');
+    oid=d.order_id;
+    $('#qr').src=d.qr; $('#amt').textContent='₹'+d.amount.toFixed(2);
+    $('#upi').textContent=d.upi_id; $('#oid').textContent=d.order_id; $('#open').href=d.link;
+    deadline=Date.now()+d.ttl*1000;
+    view('pay');
+    tickId=setInterval(timer,1000); timer();
+    pollId=setInterval(check,2000);
+  }catch(e){toast(e.message);view('home')}
+}
+
+function timer(){
+  const s=Math.max(0,Math.floor((deadline-Date.now())/1000));
+  $('#t').textContent=String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');
+  if(!s){stop();view('exp')}
+}
+
+async function check(){
+  if(busy||!oid) return; busy=true;
+  try{
+    const d=await (await fetch('/api/status/'+oid)).json();
+    if(d.status==='paid'){stop();success(d)}
+    else if(d.status==='expired'){stop();view('exp')}
+  }catch(e){} finally{busy=false}
+}
+
+function success(d){
+  $('#ok-amt').textContent='₹'+Number(d.amount||0).toFixed(2);
+  $('#ok-oid').textContent=oid; $('#ok-utr').textContent=d.utr||'—';
+  view('ok'); confetti();
+  if(navigator.vibrate) navigator.vibrate([120,60,120]);
+}
+
+/* confetti */
+function confetti(){
+  const c=$('#cf'),x=c.getContext('2d');c.width=innerWidth;c.height=innerHeight;
+  const cols=['#6d4aff','#00b8d9','#3ddc97','#ffd166','#ff6b9d'];
+  const P=Array.from({length:150},()=>({x:innerWidth/2,y:innerHeight/2.4,vx:(Math.random()-.5)*16,vy:Math.random()*-14-3,
+    s:Math.random()*8+4,r:Math.random()*6,vr:(Math.random()-.5)*.4,c:cols[Math.random()*5|0]}));
+  let f=0;(function loop(){
+    x.clearRect(0,0,c.width,c.height);
+    P.forEach(p=>{p.vy+=.3;p.x+=p.vx;p.y+=p.vy;p.r+=p.vr;x.save();x.translate(p.x,p.y);x.rotate(p.r);x.fillStyle=p.c;x.fillRect(-p.s/2,-p.s/2,p.s,p.s*.6);x.restore()});
+    if(++f<200) requestAnimationFrame(loop); else x.clearRect(0,0,c.width,c.height);
+  })();
+}
+</script>
+</body>
+</html>
+"""
+
+_hits, _lock = defaultdict(deque), threading.Lock()
 
 
-# --------------------------- GATEWAY CALLS ---------------------------
-def gw_create(order_id: str, amount: float):
-    """Returns (ok, data_dict). Server soya ho to 60s tak wait karta hai."""
-    r = requests.post(
-        f"{GATEWAY}/api/order",
-        json={"order_id": order_id, "amount": amount},
-        headers=HEADERS,
-        timeout=60,
-    )
-    try:
-        data = r.json()
-    except Exception:
-        data = {"error": f"HTTP {r.status_code}"}
-    return r.ok, data
+def too_many(ip):
+    now = time.time()
+    with _lock:
+        q = _hits[ip]
+        while q and now - q[0] > 60:
+            q.popleft()
+        if len(q) >= 4:
+            return True
+        q.append(now)
+        return False
 
 
-def gw_verify(order_id: str):
-    r = requests.get(f"{GATEWAY}/api/verify/{order_id}", headers=HEADERS, timeout=15)
-    r.raise_for_status()
-    return r.json()
-
-
-# ------------------------------ HELPERS ------------------------------
-def make_qr(amount: float, order_id: str) -> io.BytesIO:
-    link = (
-        f"upi://pay?pa={UPI_ID}&pn={quote(PAYEE_NAME)}"
-        f"&am={amount:.2f}&cu=INR&tn={quote('Order ' + order_id)}"
-    )
-    img = qrcode.make(link)
+def qr_data_url(text):
     buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    buf.seek(0)
-    buf.name = "qr.png"
-    return buf
+    qrcode.make(text, box_size=8, border=2).save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def pay_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton(f"💳  𝗣𝗮𝘆 ₹{PRICE}", callback_data="pay")]])
+@app.get("/")
+def home():
+    return Response(PAGE, mimetype="text/html")
 
 
-def cancel_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("❌  𝗖𝗮𝗻𝗰𝗲𝗹", callback_data="cancel")]])
+@app.get("/health")
+def health():
+    return jsonify(status="ok")
 
 
-WELCOME = (
-    "✨ <b>𝗪𝗲𝗹𝗰𝗼𝗺𝗲 𝘁𝗼 𝗚𝗮𝘁𝗲𝘄𝗮𝘆 𝗫</b> ✨\n"
-    "━━━━━━━━━━━━━━━━━━\n"
-    "⚡ Fast  •  🔒 Secure  •  🤖 Auto-Verified\n\n"
-    f"💰 <b>𝗣𝗿𝗶𝗰𝗲:</b> ₹{PRICE}\n"
-    "📲 Neeche button dabao, QR scan karo aur pay karo.\n"
-    "✅ Payment hote hi yahan apne aap confirm ho jayega.\n"
-    "━━━━━━━━━━━━━━━━━━"
-)
-
-
-async def safe_edit_caption(bot, chat_id, msg_id, text):
+@app.post("/api/create")
+def create():
+    ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
+    if too_many(ip):
+        return jsonify(error="Bahut zyada requests. 1 minute baad try karo."), 429
+    oid = f"web{int(time.time())}{secrets.token_hex(3)}"
     try:
-        await bot.edit_message_caption(
-            chat_id=chat_id,
-            message_id=msg_id,
-            caption=text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=None,
-        )
-    except Exception as e:
-        log.warning("edit caption failed: %s", e)
-
-
-# ------------------------------ WATCHER ------------------------------
-async def watch_order(app: Application, uid: int, chat_id: int, msg_id: int, order_id: str, amount: float):
-    """Har 2 second me order status check karta hai."""
-    deadline = time.time() + ORDER_TTL
-    try:
-        while time.time() < deadline:
-            await asyncio.sleep(POLL_EVERY)
-            try:
-                data = await asyncio.to_thread(gw_verify, order_id)
-            except Exception as e:
-                log.warning("verify error (%s): %s", order_id, e)
-                continue
-
-            status = data.get("status")
-            if status == "paid":
-                utr = data.get("utr") or "N/A"
-                text = (
-                    "✅ <b>𝗣𝗔𝗬𝗠𝗘𝗡𝗧 𝗩𝗘𝗥𝗜𝗙𝗜𝗘𝗗</b> ✅\n"
-                    "━━━━━━━━━━━━━━━━━━\n"
-                    f"💵 <b>Amount:</b> ₹{amount:.2f}\n"
-                    f"🧾 <b>Order ID:</b> <code>{order_id}</code>\n"
-                    f"🔖 <b>UTR:</b> <code>{utr}</code>\n"
-                    "━━━━━━━━━━━━━━━━━━\n"
-                    "🎉 Thank you! Payment mil gaya."
-                )
-                await safe_edit_caption(app.bot, chat_id, msg_id, text)
-                await app.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML)
-                return
-            if status == "expired":
-                break
-
-        await safe_edit_caption(
-            app.bot, chat_id, msg_id,
-            "⌛ <b>𝗢𝗿𝗱𝗲𝗿 𝗘𝘅𝗽𝗶𝗿𝗲𝗱</b>\nPayment nahi mila. Dobara /start dabake naya order banao.",
-        )
-    except asyncio.CancelledError:
-        raise
+        r = requests.post(f"{GATEWAY}/api/order", json={"order_id": oid, "amount": PRICE},
+                          headers=HDR, timeout=60)
+        d = r.json()
     except Exception:
-        log.exception("watcher crashed")
-    finally:
-        cur = ACTIVE.get(uid)
-        if cur and cur["order_id"] == order_id:
-            ACTIVE.pop(uid, None)
+        return jsonify(error="Gateway server se connect nahi hua. Dobara try karo."), 502
+    if not r.ok or "pay_amount" not in d:
+        return jsonify(error=d.get("error", "Order nahi bana")), 502
+    amt = float(d["pay_amount"])
+    link = f"upi://pay?pa={UPI_ID}&pn={quote(PAYEE)}&am={amt:.2f}&cu=INR&tn={quote('Order ' + oid)}"
+    return jsonify(order_id=oid, amount=amt, upi_id=UPI_ID, link=link,
+                   qr=qr_data_url(link), ttl=TTL)
 
 
-# ------------------------------ HANDLERS ------------------------------
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(WELCOME, parse_mode=ParseMode.HTML, reply_markup=pay_keyboard())
-
-
-async def on_pay(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    uid = q.from_user.id
-    chat_id = q.message.chat_id
-
-    if uid in ACTIVE:
-        await q.answer("⚠️ Ek payment pehle se pending hai. Pehle use pay ya cancel karo.", show_alert=True)
-        return
-    await q.answer("⏳ Order ban raha hai...")
-
-    order_id = f"{uid}_{int(time.time())}"
+@app.get("/api/status/<oid>")
+def status(oid):
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", oid):
+        return jsonify(status="invalid"), 400
     try:
-        ok, data = await asyncio.to_thread(gw_create, order_id, PRICE)
-    except Exception as e:
-        log.warning("create error: %s", e)
-        await context.bot.send_message(chat_id, "❌ Server se connect nahi hua. Thodi der baad try karo.")
-        return
-
-    if not ok or "pay_amount" not in data:
-        await context.bot.send_message(chat_id, f"❌ Order nahi bana: {data.get('error', 'unknown error')}")
-        return
-
-    amount = float(data["pay_amount"])
-    caption = (
-        "🧾 <b>𝗣𝗮𝘆𝗺𝗲𝗻𝘁 𝗗𝗲𝘁𝗮𝗶𝗹𝘀</b>\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"💵 <b>Pay Exactly:</b> ₹{amount:.2f}\n"
-        f"🆔 <b>Order:</b> <code>{order_id}</code>\n"
-        f"🏦 <b>UPI:</b> <code>{UPI_ID}</code>\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "📷 QR scan karo (ya UPI ID pe bhejo).\n"
-        f"⚠️ <b>Bilkul ₹{amount:.2f}</b> hi pay karna, warna verify nahi hoga.\n"
-        "🔄 Auto-check chalu hai...  ⏱ 30 min valid"
-    )
-    msg = await context.bot.send_photo(
-        chat_id,
-        photo=make_qr(amount, order_id),
-        caption=caption,
-        parse_mode=ParseMode.HTML,
-        reply_markup=cancel_keyboard(),
-    )
-
-    task = asyncio.create_task(watch_order(context.application, uid, chat_id, msg.message_id, order_id, amount))
-    ACTIVE[uid] = {"order_id": order_id, "task": task, "chat_id": chat_id, "msg_id": msg.message_id}
-
-
-async def on_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    uid = q.from_user.id
-    info = ACTIVE.pop(uid, None)
-    if not info:
-        await q.answer("Koi active order nahi hai.", show_alert=True)
-        return
-    info["task"].cancel()
-    await q.answer("Order cancel kar diya.")
-    await safe_edit_caption(
-        context.bot, info["chat_id"], info["msg_id"],
-        "❌ <b>𝗢𝗿𝗱𝗲𝗿 𝗖𝗮𝗻𝗰𝗲𝗹𝗹𝗲𝗱</b>\nNaya order ke liye /start dabao.",
-    )
-
-
-# --------------------- RENDER KE LIYE PORT WALA SERVER ---------------------
-class Ping(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
-        self.end_headers()
-        self.wfile.write(b"Gateway X bot is running")
-
-    def do_HEAD(self):
-        self.send_response(200)
-        self.end_headers()
-
-    def log_message(self, *args):
-        pass
-
-
-def run_web():
-    HTTPServer(("0.0.0.0", PORT), Ping).serve_forever()
-
-
-# --------------------------------- MAIN ---------------------------------
-def main():
-    threading.Thread(target=run_web, daemon=True).start()
-    log.info("Web server on port %s", PORT)
-
-    app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CallbackQueryHandler(on_pay, pattern="^pay$"))
-    app.add_handler(CallbackQueryHandler(on_cancel, pattern="^cancel$"))
-    log.info("Bot started")
-    app.run_polling(drop_pending_updates=True)
+        r = requests.get(f"{GATEWAY}/api/verify/{oid}", headers=HDR, timeout=15)
+        if r.status_code == 404:
+            return jsonify(status="unknown")
+        d = r.json()
+    except Exception:
+        return jsonify(status="error")
+    return jsonify(status=d.get("status", "error"), utr=d.get("utr"), amount=d.get("pay_amount"))
 
 
 if __name__ == "__main__":
-    main()
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
