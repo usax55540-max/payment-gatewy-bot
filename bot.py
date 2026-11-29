@@ -13,7 +13,7 @@ import requests
 from flask import Flask, Response, jsonify, request
 
 # ---- Render > Environment me ye set karo ----
-API_KEY = os.environ["API_KEY"]                      # gwx_... (code me mat likhna)
+API_KEY = os.environ["gwx_Dzk8BWr92K8GfneWiK0E0iovWvVEi80d"]                      # gwx_... (code me mat likhna)
 UPI_ID = os.environ.get("UPI_ID", "vanshx9@ybl")
 PAYEE = os.environ.get("PAYEE_NAME", "VanshX")
 GATEWAY = os.environ.get("GATEWAY_URL", "https://fk-01.onrender.com").rstrip("/")
